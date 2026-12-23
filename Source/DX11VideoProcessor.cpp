@@ -38,16 +38,21 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V12 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V13 Present dedicated thread timeout-drop + FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
 namespace {
 FILE* g_diag=nullptr; bool g_diagInit=false; bool g_diagOn=false;
 long long g_recv=0,g_pres=0,g_skip=0,g_fail=0;
 long long g_lastRecvTick=0,g_lastPresTick=0,g_lastSummary=0;
 long long g_presMaxMs=0,g_presSumMs=0,g_presCntSec=0,g_recvSec=0,g_presSec=0;
 long long g_recvGapMaxMs=0,g_copyMaxMs=0,g_copySumMs=0,g_renderMaxMs=0,g_renderSumMs=0;
+std::mutex g_diagMutex;
 HANDLE g_frameLatencyWaitable=nullptr; long long g_waitSkip=0;
 ID3D11Query* g_fenceQuery=nullptr; bool g_fencePending=false; long long g_fenceTick=0,g_fenceDrop=0;
 // V10 per-step: 0 getbuf 1 clear/hdr 2 process 3 subtitles 4 stats/alpha 5 vblank 6 sync 7 waitable 8 present
@@ -62,26 +67,70 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V12 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V13 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
- if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
+ if(!g_diag) return; std::lock_guard<std::mutex> lk(g_diagMutex); va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
 }
 void DiagStep(long long d[9],long long pts_ms){
  long long tot=0,mx=0; for(int i=0;i<9;i++){g_stepSum[i]+=d[i]; if(d[i]>g_stepMax[i])g_stepMax[i]=d[i]; tot+=d[i]; if(d[i]>mx)mx=d[i];} g_stepCnt++;
  if(tot>50||mx>20) DiagLog("STEP_SLOW tick=%lld pts_ms=%lld total_ms=%lld getbuf=%lld clear_hdr=%lld process=%lld subtitles=%lld stats_alpha=%lld vblank=%lld sync=%lld waitable=%lld present=%lld recv=%lld pres=%lld skip=%lld\n",DiagNowMs(),pts_ms,tot,d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],g_recv,g_pres,g_skip);
 }
+long long g_presBusyDrop=0,g_presAsync=0;
+std::atomic<bool> g_presBusy{false};
 void DiagSummary(long long now,long long pts_ms){
  if(now-g_lastSummary<1000) return;
- DiagLog("tick=%lld recv=%lld pres=%lld skip=%lld fail=%lld recv_s=%lld pres_s=%lld pres_avg_ms=%lld pres_max_ms=%lld last_recv_age_ms=%lld last_pres_age_ms=%lld pts_ms=%lld recv_gap_max_ms=%lld copy_avg_ms=%lld copy_max_ms=%lld render_avg_ms=%lld render_max_ms=%lld step_avg_ms=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld step_max_ms=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n",
+ DiagLog("tick=%lld recv=%lld pres=%lld skip=%lld fail=%lld recv_s=%lld pres_s=%lld pres_avg_ms=%lld pres_max_ms=%lld last_recv_age_ms=%lld last_pres_age_ms=%lld pts_ms=%lld recv_gap_max_ms=%lld copy_avg_ms=%lld copy_max_ms=%lld render_avg_ms=%lld render_max_ms=%lld step_avg_ms=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld step_max_ms=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld pres_busy_drop=%lld pres_async=%lld pres_busy=%d\n",
   now,g_recv,g_pres,g_skip,g_fail,g_recvSec,g_presSec,
   g_presCntSec?g_presSumMs/g_presCntSec:0,g_presMaxMs,
   g_lastRecvTick?now-g_lastRecvTick:-1,g_lastPresTick?now-g_lastPresTick:-1,pts_ms,
   g_recvGapMaxMs,g_recvSec?g_copySumMs/g_recvSec:0,g_copyMaxMs,g_recvSec?g_renderSumMs/g_recvSec:0,g_renderMaxMs,
   g_stepCnt?g_stepSum[0]/g_stepCnt:0,g_stepCnt?g_stepSum[1]/g_stepCnt:0,g_stepCnt?g_stepSum[2]/g_stepCnt:0,g_stepCnt?g_stepSum[3]/g_stepCnt:0,g_stepCnt?g_stepSum[4]/g_stepCnt:0,g_stepCnt?g_stepSum[5]/g_stepCnt:0,g_stepCnt?g_stepSum[6]/g_stepCnt:0,g_stepCnt?g_stepSum[7]/g_stepCnt:0,g_stepCnt?g_stepSum[8]/g_stepCnt:0,
-  g_stepMax[0],g_stepMax[1],g_stepMax[2],g_stepMax[3],g_stepMax[4],g_stepMax[5],g_stepMax[6],g_stepMax[7],g_stepMax[8]);
+  g_stepMax[0],g_stepMax[1],g_stepMax[2],g_stepMax[3],g_stepMax[4],g_stepMax[5],g_stepMax[6],g_stepMax[7],g_stepMax[8],g_presBusyDrop,g_presAsync,g_presBusy?1:0);
  g_lastSummary=now; g_recvSec=g_presSec=g_presCntSec=g_presSumMs=g_presMaxMs=0;
  g_recvGapMaxMs=g_copyMaxMs=g_copySumMs=g_renderMaxMs=g_renderSumMs=0; for(int i=0;i<9;i++)g_stepSum[i]=g_stepMax[i]=0; g_stepCnt=0;
+}
+// V13: dedicated Present thread. Render submits and returns; while a Present is
+// blocked in the driver (observed 500ms), subsequent frames are dropped at
+// Render entry (PRESENT_BUSY_DROP) without touching the back buffer, so the
+// decoder/graph never stalls behind Present. Single in-flight Present only.
+struct PresJob{ IDXGISwapChain1* sc=nullptr; long long pts_ms=0; long long submitTick=0; };
+std::mutex g_presMutex; std::condition_variable g_presCv;
+PresJob g_presJob; bool g_presHasJob=false; bool g_presThreadStarted=false;
+std::atomic<long long> g_presSubmitTick{0};
+extern bool g_bPresent;
+void PresThreadMain(){
+ for(;;){
+  PresJob job;
+  { std::unique_lock<std::mutex> lk(g_presMutex);
+    g_presCv.wait(lk,[]{return g_presHasJob;});
+    job=g_presJob; g_presJob.sc=nullptr; g_presHasJob=false; }
+  long long start=DiagNowMs();
+  g_bPresent=true;
+  HRESULT hr=job.sc->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
+  g_bPresent=false;
+  long long now=DiagNowMs(); long long dur=now-start;
+  if(hr==DXGI_ERROR_WAS_STILL_DRAWING){ g_skip++; DiagLog("PRESENT_SKIP tick=%lld dur_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n",now,dur,job.pts_ms,g_recv,g_pres,g_skip); }
+  else if(SUCCEEDED(hr)){ g_pres++; g_presSec++; g_presAsync++; }
+  else g_fail++;
+  g_presCntSec++; g_presSumMs+=dur; if(dur>g_presMaxMs)g_presMaxMs=dur;
+  if(dur>50||FAILED(hr)) DiagLog("PRESENT_ASYNC tick=%lld start=%lld dur_ms=%lld hr=0x%08lx pts_ms=%lld recv=%lld pres=%lld skip=%lld fail=%lld busy_drop=%lld\n",now,start,dur,(unsigned long)hr,job.pts_ms,g_recv,g_pres,g_skip,g_fail,g_presBusyDrop);
+  g_lastPresTick=now;
+  job.sc->Release();
+  g_presBusy=false;
+ }
+}
+bool PresSubmit(IDXGISwapChain1* sc,long long pts_ms){
+ { std::lock_guard<std::mutex> lk(g_presMutex);
+   if(!g_presThreadStarted){ g_presThreadStarted=true; std::thread(PresThreadMain).detach(); }
+   if(g_presHasJob||g_presBusy) return false;
+   sc->AddRef(); g_presJob.sc=sc; g_presJob.pts_ms=pts_ms; g_presJob.submitTick=DiagNowMs();
+   g_presSubmitTick=g_presJob.submitTick; g_presBusy=true; g_presHasJob=true; }
+ g_presCv.notify_one(); return true;
+}
+void PresWaitIdle(DWORD timeoutMs){
+ long long end=DiagNowMs()+timeoutMs;
+ while(g_presBusy && DiagNowMs()<end) Sleep(1);
 }
 }
 
@@ -814,6 +863,7 @@ void CDX11VideoProcessor::ReleaseDevice()
 
 void CDX11VideoProcessor::ReleaseSwapChain()
 {
+	if (g_diagOn) PresWaitIdle(2000); // V13: don't tear down under in-flight Present
 	if (g_frameLatencyWaitable) { CloseHandle(g_frameLatencyWaitable); g_frameLatencyWaitable = nullptr; }
 	if (m_pDXGISwapChain1) {
 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
@@ -2684,6 +2734,12 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
 {
 	long long st[10]={}; if(g_diagOn) st[0]=DiagNowMs();
+	if (g_diagOn && g_presBusy) { // V13: Present blocked in driver; drop without touching back buffer
+		g_presBusyDrop++; g_skip++;
+		if (g_presBusyDrop <= 5 || g_presBusyDrop % 60 == 0) DiagLog("PRESENT_BUSY_DROP tick=%lld busy_drop=%lld busy_age_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", DiagNowMs(), g_presBusyDrop, DiagNowMs()-(long long)g_presSubmitTick, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
+		DiagSummary(DiagNowMs(), (long long)(frameStartTime/10000));
+		return S_FALSE;
+	}
 	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
 
@@ -2915,29 +2971,26 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		diagPresStart = DiagNowMs();
 	}
 	if(g_diagOn) st[8]=DiagNowMs();
-	g_bPresent = true;
-	// V2 trial: nonblocking Present when diag enabled; WAS_STILL_DRAWING = drop frame, never stall pipeline
-	hr = g_diagOn ? m_pDXGISwapChain1->Present(0, DXGI_PRESENT_DO_NOT_WAIT)
-	              : m_pDXGISwapChain1->Present(1, 0);
-	g_bPresent = false;
 	if (g_diagOn) {
-		long long now = DiagNowMs(); long long dur = now - diagPresStart;
-		if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-			g_skip++;
-			if (g_skip <= 5 || g_skip % 60 == 0) DiagLog("PRESENT_SKIP tick=%lld dur_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", now, dur, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
-			hr = S_FALSE; // dropped, not an error: keep graph running
-		} else if (SUCCEEDED(hr)) { g_pres++; g_presSec++; } else g_fail++;
-		g_presCntSec++; g_presSumMs += dur; if (dur > g_presMaxMs) g_presMaxMs = dur;
-		if (dur > 50 || FAILED(hr)) DiagLog("PRESENT tick=%lld start=%lld dur_ms=%lld hr=0x%08lx pts_ms=%lld recv=%lld pres=%lld skip=%lld fail=%lld\n", now, diagPresStart, dur, (unsigned long)hr, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip, g_fail);
-		g_lastPresTick = now;
-		DiagSummary(now, (long long)(frameStartTime/10000));
-	}
-	if(g_diagOn){st[9]=DiagNowMs(); long long d[9]; for(int i=0;i<9;i++)d[i]=st[i+1]-st[i]; DiagStep(d,(long long)(frameStartTime/10000));}
-	if (g_diagOn && SUCCEEDED(hr)) {
+		// V13: submit Present to dedicated thread and return immediately.
+		// If it blocks in the driver, later frames drop at Render entry.
 		m_pDeviceContext->Flush();
 		if (!g_fenceQuery) { D3D11_QUERY_DESC qd={D3D11_QUERY_EVENT,0}; m_pDevice->CreateQuery(&qd,&g_fenceQuery); }
 		if (g_fenceQuery) { m_pDeviceContext->End(g_fenceQuery); m_pDeviceContext->Flush(); g_fencePending=true; g_fenceTick=DiagNowMs(); }
+		if (PresSubmit(m_pDXGISwapChain1, (long long)(frameStartTime/10000))) {
+			hr = S_OK;
+		} else {
+			g_presBusyDrop++; g_skip++; hr = S_FALSE;
+			DiagLog("PRESENT_BUSY_DROP tick=%lld busy_drop=%lld busy_age_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", DiagNowMs(), g_presBusyDrop, DiagNowMs()-(long long)g_presSubmitTick, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
+		}
+		DiagSummary(DiagNowMs(), (long long)(frameStartTime/10000));
+	} else {
+		g_bPresent = true;
+		hr = m_pDXGISwapChain1->Present(1, 0);
+		g_bPresent = false;
 	}
+	if(g_diagOn){st[9]=DiagNowMs(); long long d[9]; for(int i=0;i<9;i++)d[i]=st[i+1]-st[i]; DiagStep(d,(long long)(frameStartTime/10000));}
+	// V13: fence armed before PresSubmit; no context use after submit (present thread owns Present)
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
 
 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
@@ -3577,6 +3630,7 @@ HRESULT CDX11VideoProcessor::SetWindowRect(const CRect& windowRect)
 	const UINT h = m_windowRect.Height();
 
 	if (m_pDXGISwapChain1 && !m_bExclusiveScreen) {
+		if (g_diagOn) PresWaitIdle(2000);
 		hr = m_pDXGISwapChain1->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, g_diagOn ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
 	}
 
