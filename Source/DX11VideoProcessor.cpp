@@ -46,6 +46,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+bool g_bPresent = false;
 namespace {
 FILE* g_diag=nullptr; bool g_diagInit=false; bool g_diagOn=false;
 long long g_recv=0,g_pres=0,g_skip=0,g_fail=0;
@@ -98,7 +99,6 @@ struct PresJob{ IDXGISwapChain1* sc=nullptr; long long pts_ms=0; long long submi
 std::mutex g_presMutex; std::condition_variable g_presCv;
 PresJob g_presJob; bool g_presHasJob=false; bool g_presThreadStarted=false;
 std::atomic<long long> g_presSubmitTick{0};
-extern bool g_bPresent;
 void PresThreadMain(){
  for(;;){
   PresJob job;
@@ -134,7 +134,6 @@ void PresWaitIdle(DWORD timeoutMs){
 }
 }
 
-bool g_bPresent = false;
 bool g_bCreateSwapChain = false;
 HWND g_hWnd = nullptr;
 
