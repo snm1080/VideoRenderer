@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V11 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V12 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -62,7 +62,7 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V11 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V12 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
@@ -2904,7 +2904,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	if(g_diagOn) st[7]=DiagNowMs();
 	long long diagPresStart = g_diagOn ? DiagNowMs() : 0;
 	if (g_diagOn && g_frameLatencyWaitable) {
-		DWORD waitRes = WaitForSingleObject(g_frameLatencyWaitable, 20);
+		DWORD waitRes = WaitForSingleObject(g_frameLatencyWaitable, 0);
 		if (waitRes == WAIT_TIMEOUT) {
 			g_waitSkip++; g_skip++;
 			if (g_waitSkip <= 5 || g_waitSkip % 60 == 0) DiagLog("WAIT_SKIP tick=%lld wait_skip=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", DiagNowMs(), g_waitSkip, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
