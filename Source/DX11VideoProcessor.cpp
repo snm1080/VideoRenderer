@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V1 diagnostic only, no behavior change
+// MPCVR_DIAG_4K60_V2 Present nonblocking trial (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -57,7 +57,7 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V1 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V2 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
@@ -2841,11 +2841,17 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 
 	long long diagPresStart = g_diagOn ? DiagNowMs() : 0;
 	g_bPresent = true;
-	hr = m_pDXGISwapChain1->Present(1, 0);
+	// V2 trial: nonblocking Present when diag enabled; WAS_STILL_DRAWING = drop frame, never stall pipeline
+	hr = g_diagOn ? m_pDXGISwapChain1->Present(0, DXGI_PRESENT_DO_NOT_WAIT)
+	              : m_pDXGISwapChain1->Present(1, 0);
 	g_bPresent = false;
 	if (g_diagOn) {
 		long long now = DiagNowMs(); long long dur = now - diagPresStart;
-		if (SUCCEEDED(hr)) { g_pres++; g_presSec++; } else g_fail++;
+		if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+			g_skip++;
+			if (g_skip <= 5 || g_skip % 60 == 0) DiagLog("PRESENT_SKIP tick=%lld dur_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", now, dur, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
+			hr = S_FALSE; // dropped, not an error: keep graph running
+		} else if (SUCCEEDED(hr)) { g_pres++; g_presSec++; } else g_fail++;
 		g_presCntSec++; g_presSumMs += dur; if (dur > g_presMaxMs) g_presMaxMs = dur;
 		if (dur > 50 || FAILED(hr)) DiagLog("PRESENT tick=%lld start=%lld dur_ms=%lld hr=0x%08lx pts_ms=%lld recv=%lld pres=%lld skip=%lld fail=%lld\n", now, diagPresStart, dur, (unsigned long)hr, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip, g_fail);
 		g_lastPresTick = now;
