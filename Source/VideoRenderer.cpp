@@ -522,9 +522,10 @@ HRESULT CMpcVideoRenderer::DoRenderSample(IMediaSample* pSample)
 }
 
 
-// MPCVR_DIAG_4K60_V6 async receive queue: Receive() enqueues with bounded backpressure so
+// MPCVR_DIAG_4K60_V7 async receive queue: Receive() enqueues with bounded backpressure so
 // decoder Deliver() no longer blocks in WaitForRenderTime/Render; worker renders
-// on the reference clock and drops late frames when a newer frame is queued.
+// only near-clock frames, drops >100ms-late frames unconditionally (V6 kept
+// rendering them when the queue was empty, pts fell far behind the clock).
 namespace {
 FILE* g_vrDiag = nullptr;
 bool g_vrDiagInit = false;
@@ -539,7 +540,7 @@ void VrDiagInit()
 	g_vrDiagOn = (n && buf[0] == '1') || GetFileAttributesA((std::string(tmp) + "mpcvr-diag.enable").c_str()) != INVALID_FILE_ATTRIBUTES;
 	if (!g_vrDiagOn) return;
 	g_vrDiag = fopen((std::string(tmp) + "mpcvr-diag.log").c_str(), "a");
-	if (g_vrDiag) { fprintf(g_vrDiag, "MPCVR_DIAG_4K60_V6 ASYNC_QUEUE start tick=%lld\n", (long long)GetTickCount64()); fflush(g_vrDiag); }
+	if (g_vrDiag) { fprintf(g_vrDiag, "MPCVR_DIAG_4K60_V7 ASYNC_QUEUE start tick=%lld\n", (long long)GetTickCount64()); fflush(g_vrDiag); }
 }
 void VrDiagLog(const char* fmt, ...)
 {
@@ -548,6 +549,8 @@ void VrDiagLog(const char* fmt, ...)
 	va_list ap; va_start(ap, fmt); vfprintf(g_vrDiag, fmt, ap); va_end(ap); fflush(g_vrDiag);
 }
 }
+
+extern std::atomic<long long> g_vrPresentCount; // successful Present() count, DX11VideoProcessor.cpp
 
 bool CMpcVideoRenderer::AsyncDiagEnabled()
 {
@@ -626,8 +629,8 @@ void CMpcVideoRenderer::AsyncWorker()
 			if (!m_asyncCv.wait_for(lock, std::chrono::milliseconds(1000),
 					[&] { return m_asyncStop || !m_asyncQueue.empty(); })) {
 				// idle heartbeat
-				VrDiagLog("ASYNC_HEARTBEAT tick=%lld state=idle enq=%lld rendered=%lld drop_full=%lld drop_late=%lld early=%lld queued=%zu last_pts_ms=%lld last_stream_ms=%lld\n",
-					(long long)GetTickCount64(), m_asyncEnq, m_asyncRendered, m_asyncDropFull, m_asyncDropLate, m_asyncEarlyRender,
+				VrDiagLog("ASYNC_HEARTBEAT tick=%lld state=idle enq=%lld rendered=%lld drop_full=%lld drop_late=%lld drop_future=%lld early=%lld pres=%lld queued=%zu last_pts_ms=%lld last_stream_ms=%lld\n",
+					(long long)GetTickCount64(), m_asyncEnq, m_asyncRendered, m_asyncDropFull, m_asyncDropLate, m_asyncDropFuture, m_asyncEarlyRender, g_vrPresentCount.load(),
 					m_asyncQueue.size(), m_asyncLastPtsMs.load(), m_asyncLastStreamMs.load());
 				continue;
 			}
@@ -641,10 +644,17 @@ void CMpcVideoRenderer::AsyncWorker()
 		const bool bTimes = SUCCEEDED(pSample->GetTime(&rtStart, &rtEnd));
 		if (bTimes) m_asyncLastPtsMs = (long long)(rtStart / 10000);
 
-		// Wait until frame start on the reference clock, capped: a frame far
-		// ahead of the clock means the decoder raced ahead; holding it stalls
-		// the whole queue (V5 bug). Render early instead after the cap.
+		// V7 near-clock only: render only when stream time is within
+		// [-2ms, rtEnd+100ms] of the frame. >100ms late drops
+		// unconditionally (even queue-empty: rendering stale frames is
+		// what left pts 64s behind the clock in V6). A frame ahead of
+		// the clock waits for it (backpressure paces the decoder, so
+		// this cannot run away like V5); if it is still >100ms ahead
+		// after 250ms the clock base does not match this frame
+		// (seek/restart), drop it instead of rendering early or
+		// holding the queue.
 		bool bDrop = false;
+		bool bDropFuture = false;
 		const ULONGLONG waitStart = GetTickCount64();
 		m_asyncWorkerState = 1;
 		while (bTimes && m_pClock && m_State == State_Running && !m_bFlushing && !m_asyncStop) {
@@ -652,28 +662,19 @@ void CMpcVideoRenderer::AsyncWorker()
 			if (FAILED(m_pClock->GetTime(&rtNow))) break;
 			const REFERENCE_TIME rtStream = rtNow - m_tStart;
 			m_asyncLastStreamMs = (long long)(rtStream / 10000);
-			size_t queuedBehind = 0;
-			{
-				std::lock_guard<std::mutex> lock(m_asyncMutex);
-				queuedBehind = m_asyncQueue.size();
-			}
-			if (rtEnd < rtStream - 1000000 && queuedBehind > 0) { // >100ms late, newer waiting
+			if (rtStream - rtEnd > 1000000) { // >100ms late: drop, no exceptions
 				bDrop = true;
 				break;
 			}
-			if (rtStream >= rtStart - 20000) break; // render up to 2ms early
-			if (GetTickCount64() - waitStart >= 50) { // early cap: do not hold queue
-				m_asyncEarlyRender++;
-				if (m_asyncEarlyRender == 1 || (m_asyncEarlyRender % 600) == 0) {
-					VrDiagLog("QUEUE_EARLY_RENDER tick=%lld pts_ms=%lld stream_ms=%lld early=%lld queued=%zu\n",
-						(long long)GetTickCount64(), (long long)(rtStart / 10000), (long long)(rtStream / 10000), m_asyncEarlyRender, queuedBehind);
-				}
+			if (rtStream >= rtStart - 20000) break; // near clock: render (<=2ms early)
+			if (rtStart - rtStream > 1000000 && GetTickCount64() - waitStart >= 250) {
+				bDropFuture = true; // >100ms ahead and clock not catching up
 				break;
 			}
 			Sleep(1);
 		}
 
-		if (!bDrop && m_State == State_Running && !m_bFlushing && !m_asyncStop) {
+		if (!bDrop && !bDropFuture && m_State == State_Running && !m_bFlushing && !m_asyncStop) {
 			m_asyncWorkerState = 2;
 			CAutoLock cVideoLock(&m_InterfaceLock);
 			if (m_State == State_Running && !m_bFlushing) {
@@ -684,8 +685,14 @@ void CMpcVideoRenderer::AsyncWorker()
 		} else if (bDrop) {
 			m_asyncDropLate++;
 			if (m_asyncDropLate == 1 || (m_asyncDropLate % 600) == 0) {
-				VrDiagLog("QUEUE_DROP_LATE tick=%lld pts_ms=%lld drop_late=%lld\n",
-					(long long)GetTickCount64(), (long long)(rtStart / 10000), m_asyncDropLate);
+				VrDiagLog("QUEUE_DROP_LATE tick=%lld pts_ms=%lld stream_ms=%lld drop_late=%lld pres=%lld\n",
+					(long long)GetTickCount64(), (long long)(rtStart / 10000), m_asyncLastStreamMs.load(), m_asyncDropLate, g_vrPresentCount.load());
+			}
+		} else if (bDropFuture) {
+			m_asyncDropFuture++;
+			if (m_asyncDropFuture == 1 || (m_asyncDropFuture % 600) == 0) {
+				VrDiagLog("QUEUE_DROP_FUTURE tick=%lld pts_ms=%lld stream_ms=%lld drop_future=%lld pres=%lld\n",
+					(long long)GetTickCount64(), (long long)(rtStart / 10000), m_asyncLastStreamMs.load(), m_asyncDropFuture, g_vrPresentCount.load());
 			}
 		}
 		pSample->Release();
@@ -699,8 +706,8 @@ void CMpcVideoRenderer::AsyncWorker()
 				std::lock_guard<std::mutex> lock(m_asyncMutex);
 				queued = m_asyncQueue.size();
 			}
-			VrDiagLog("ASYNC_HEARTBEAT tick=%lld state=%d enq=%lld rendered=%lld drop_full=%lld drop_late=%lld early=%lld queued=%zu last_pts_ms=%lld last_stream_ms=%lld\n",
-				(long long)now, m_asyncWorkerState.load(), m_asyncEnq, m_asyncRendered, m_asyncDropFull, m_asyncDropLate, m_asyncEarlyRender,
+			VrDiagLog("ASYNC_HEARTBEAT tick=%lld state=%d enq=%lld rendered=%lld drop_full=%lld drop_late=%lld drop_future=%lld early=%lld pres=%lld queued=%zu last_pts_ms=%lld last_stream_ms=%lld\n",
+				(long long)now, m_asyncWorkerState.load(), m_asyncEnq, m_asyncRendered, m_asyncDropFull, m_asyncDropLate, m_asyncDropFuture, m_asyncEarlyRender, g_vrPresentCount.load(),
 				queued, m_asyncLastPtsMs.load(), m_asyncLastStreamMs.load());
 		}
 
