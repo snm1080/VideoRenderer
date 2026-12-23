@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V9 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V10 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -49,6 +49,8 @@ long long g_lastRecvTick=0,g_lastPresTick=0,g_lastSummary=0;
 long long g_presMaxMs=0,g_presSumMs=0,g_presCntSec=0,g_recvSec=0,g_presSec=0;
 long long g_recvGapMaxMs=0,g_copyMaxMs=0,g_copySumMs=0,g_renderMaxMs=0,g_renderSumMs=0;
 HANDLE g_frameLatencyWaitable=nullptr; long long g_waitSkip=0;
+// V10 per-step: 0 getbuf 1 clear/hdr 2 process 3 subtitles 4 stats/alpha 5 vblank 6 sync 7 waitable 8 present
+long long g_stepSum[9]={},g_stepMax[9]={},g_stepCnt=0;
 long long DiagNowMs(){ return (long long)GetTickCount64(); }
 void DiagInit(){
  if(g_diagInit) return; g_diagInit=true;
@@ -59,20 +61,26 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V9 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V10 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
 }
+void DiagStep(long long d[9],long long pts_ms){
+ long long tot=0,mx=0; for(int i=0;i<9;i++){g_stepSum[i]+=d[i]; if(d[i]>g_stepMax[i])g_stepMax[i]=d[i]; tot+=d[i]; if(d[i]>mx)mx=d[i];} g_stepCnt++;
+ if(tot>50||mx>20) DiagLog("STEP_SLOW tick=%lld pts_ms=%lld total_ms=%lld getbuf=%lld clear_hdr=%lld process=%lld subtitles=%lld stats_alpha=%lld vblank=%lld sync=%lld waitable=%lld present=%lld recv=%lld pres=%lld skip=%lld\n",DiagNowMs(),pts_ms,tot,d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],g_recv,g_pres,g_skip);
+}
 void DiagSummary(long long now,long long pts_ms){
  if(now-g_lastSummary<1000) return;
- DiagLog("tick=%lld recv=%lld pres=%lld skip=%lld fail=%lld recv_s=%lld pres_s=%lld pres_avg_ms=%lld pres_max_ms=%lld last_recv_age_ms=%lld last_pres_age_ms=%lld pts_ms=%lld recv_gap_max_ms=%lld copy_avg_ms=%lld copy_max_ms=%lld render_avg_ms=%lld render_max_ms=%lld\n",
+ DiagLog("tick=%lld recv=%lld pres=%lld skip=%lld fail=%lld recv_s=%lld pres_s=%lld pres_avg_ms=%lld pres_max_ms=%lld last_recv_age_ms=%lld last_pres_age_ms=%lld pts_ms=%lld recv_gap_max_ms=%lld copy_avg_ms=%lld copy_max_ms=%lld render_avg_ms=%lld render_max_ms=%lld step_avg_ms=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld step_max_ms=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n",
   now,g_recv,g_pres,g_skip,g_fail,g_recvSec,g_presSec,
   g_presCntSec?g_presSumMs/g_presCntSec:0,g_presMaxMs,
   g_lastRecvTick?now-g_lastRecvTick:-1,g_lastPresTick?now-g_lastPresTick:-1,pts_ms,
-  g_recvGapMaxMs,g_recvSec?g_copySumMs/g_recvSec:0,g_copyMaxMs,g_recvSec?g_renderSumMs/g_recvSec:0,g_renderMaxMs);
+  g_recvGapMaxMs,g_recvSec?g_copySumMs/g_recvSec:0,g_copyMaxMs,g_recvSec?g_renderSumMs/g_recvSec:0,g_renderMaxMs,
+  g_stepCnt?g_stepSum[0]/g_stepCnt:0,g_stepCnt?g_stepSum[1]/g_stepCnt:0,g_stepCnt?g_stepSum[2]/g_stepCnt:0,g_stepCnt?g_stepSum[3]/g_stepCnt:0,g_stepCnt?g_stepSum[4]/g_stepCnt:0,g_stepCnt?g_stepSum[5]/g_stepCnt:0,g_stepCnt?g_stepSum[6]/g_stepCnt:0,g_stepCnt?g_stepSum[7]/g_stepCnt:0,g_stepCnt?g_stepSum[8]/g_stepCnt:0,
+  g_stepMax[0],g_stepMax[1],g_stepMax[2],g_stepMax[3],g_stepMax[4],g_stepMax[5],g_stepMax[6],g_stepMax[7],g_stepMax[8]);
  g_lastSummary=now; g_recvSec=g_presSec=g_presCntSec=g_presSumMs=g_presMaxMs=0;
- g_recvGapMaxMs=g_copyMaxMs=g_copySumMs=g_renderMaxMs=g_renderSumMs=0;
+ g_recvGapMaxMs=g_copyMaxMs=g_copySumMs=g_renderMaxMs=g_renderSumMs=0; for(int i=0;i<9;i++)g_stepSum[i]=g_stepMax[i]=0; g_stepCnt=0;
 }
 }
 
@@ -2673,6 +2681,7 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 
 HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
 {
+	long long st[10]={}; if(g_diagOn) st[0]=DiagNowMs();
 	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
 
@@ -2687,6 +2696,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		return hr;
 	}
 
+	if(g_diagOn) st[1]=DiagNowMs();
 	uint64_t tick1 = GetPreciseTick();
 
 	if (!m_windowRect.IsRectEmpty()) {
@@ -2801,14 +2811,17 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		}
 	}
 
+	if(g_diagOn) st[2]=DiagNowMs();
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_srcRect, m_videoRect, m_FieldDrawn == 2);
 	}
 
+	if(g_diagOn) st[3]=DiagNowMs();
 	if (!m_pPSHalfOUtoInterlace) {
 		DrawSubtitles(pBackBuffer);
 	}
 
+	if(g_diagOn) st[4]=DiagNowMs();
 	if (m_bShowStats) {
 		hr = DrawStats(pBackBuffer);
 	}
@@ -2861,6 +2874,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	}
 #endif
 
+	if(g_diagOn) st[5]=DiagNowMs();
 	uint64_t tick3 = GetPreciseTick();
 	m_RenderStats.paintticks = tick3 - tick1;
 
@@ -2869,21 +2883,25 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		DLogIf(FAILED(hr), L"WaitForVBlank failed with error {}", HR2Str(hr));
 	}
 
+	if(g_diagOn) st[6]=DiagNowMs();
 	if (m_bAdjustPresentTime) {
 		SyncFrameToStreamTime(frameStartTime);
 	}
 
+	if(g_diagOn) st[7]=DiagNowMs();
 	long long diagPresStart = g_diagOn ? DiagNowMs() : 0;
 	if (g_diagOn && g_frameLatencyWaitable) {
 		DWORD waitRes = WaitForSingleObject(g_frameLatencyWaitable, 20);
 		if (waitRes == WAIT_TIMEOUT) {
 			g_waitSkip++; g_skip++;
 			if (g_waitSkip <= 5 || g_waitSkip % 60 == 0) DiagLog("WAIT_SKIP tick=%lld wait_skip=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", DiagNowMs(), g_waitSkip, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
+			if(g_diagOn){st[8]=DiagNowMs();st[9]=st[8]; long long d[9]; for(int i=0;i<9;i++)d[i]=st[i+1]-st[i]; DiagStep(d,(long long)(frameStartTime/10000));}
 			DiagSummary(DiagNowMs(), (long long)(frameStartTime/10000));
 			return S_FALSE; // frame dropped, pipeline never blocks on present queue
 		}
 		diagPresStart = DiagNowMs();
 	}
+	if(g_diagOn) st[8]=DiagNowMs();
 	g_bPresent = true;
 	// V2 trial: nonblocking Present when diag enabled; WAS_STILL_DRAWING = drop frame, never stall pipeline
 	hr = g_diagOn ? m_pDXGISwapChain1->Present(0, DXGI_PRESENT_DO_NOT_WAIT)
@@ -2901,6 +2919,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		g_lastPresTick = now;
 		DiagSummary(now, (long long)(frameStartTime/10000));
 	}
+	if(g_diagOn){st[9]=DiagNowMs(); long long d[9]; for(int i=0;i<9;i++)d[i]=st[i+1]-st[i]; DiagStep(d,(long long)(frameStartTime/10000));}
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
 
 	m_RenderStats.presentticks = GetPreciseTick() - tick3;

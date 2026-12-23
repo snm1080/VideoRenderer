@@ -31,6 +31,12 @@
 #include "SubPic/XySubPicProvider.h"
 #include "SubPic/XySubPicQueueImpl.h"
 
+// MPCVR_DIAG_4K60_V10 WaitForRenderTime timing (same gate/log)
+#include <cstdio>
+namespace { bool VrDiagOn(){ static int v=-1; if(v<0){ char tmp[MAX_PATH]={}; GetTempPathA(MAX_PATH,tmp); std::string en=std::string(tmp)+"mpcvr-diag.enable"; char buf[8]={}; DWORD n=GetEnvironmentVariableA("MPCVR_DIAG",buf,sizeof(buf)); v=((n&&buf[0]=='1')||GetFileAttributesA(en.c_str())!=INVALID_FILE_ATTRIBUTES)?1:0; } return v==1; }
+void VrDiagLog(const char* fmt,...){ char tmp[MAX_PATH]={}; GetTempPathA(MAX_PATH,tmp); std::string path=std::string(tmp)+"mpcvr-diag.log"; FILE* f=fopen(path.c_str(),"a"); if(!f)return; va_list ap; va_start(ap,fmt); vfprintf(f,fmt,ap); va_end(ap); fclose(f); } }
+
+
 #define WM_SWITCH_FULLSCREEN (WM_APP + 0x1000)
 
 #define OPT_REGKEY_VIDEORENDERER           L"Software\\MPC-BE Filters\\MPC Video Renderer"
@@ -563,7 +569,9 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 	// awoken by the clock firing or by a state change. The rendering call
 	// will lock the critical section and check we can still render the data
 
+	long long vrWaitStart = VrDiagOn() ? (long long)GetTickCount64() : 0;
 	hr = WaitForRenderTime();
+	if (vrWaitStart) { long long dur=(long long)GetTickCount64()-vrWaitStart; if (dur>50) VrDiagLog("WAIT_RENDER tick=%lld dur_ms=%lld hr=0x%08lx\n",(long long)GetTickCount64(),dur,(unsigned long)hr); }
 	if (FAILED(hr)) {
 		m_bInReceive = FALSE;
 		return NOERROR;
