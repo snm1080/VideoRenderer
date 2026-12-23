@@ -20,6 +20,9 @@
 
 #include "stdafx.h"
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdarg>
 #include <optional>
 #include <evr.h> // for MR_VIDEO_ACCELERATION_SERVICE, because the <mfapi.h> does not contain it
 #include <Mferror.h>
@@ -311,6 +314,8 @@ CMpcVideoRenderer::~CMpcVideoRenderer()
 {
 	DLog(L"CMpcVideoRenderer::~CMpcVideoRenderer()");
 
+	AsyncStopWorker();
+
 	UnregisterClassW(g_szClassName, g_hInst);
 
 	if (m_hWndParentMain) {
@@ -342,6 +347,7 @@ HRESULT CMpcVideoRenderer::BeginFlush()
 	DLog(L"CMpcVideoRenderer::BeginFlush()");
 
 	m_bFlushing = true;
+	AsyncClearQueue();
 	return __super::BeginFlush();
 }
 
@@ -514,6 +520,144 @@ HRESULT CMpcVideoRenderer::DoRenderSample(IMediaSample* pSample)
 	return hr;
 }
 
+
+// MPCVR_DIAG_4K60_V5 async receive queue: Receive() enqueues and returns at once so
+// decoder Deliver() no longer blocks in WaitForRenderTime/Render; worker renders
+// on the reference clock and drops late frames when a newer frame is queued.
+namespace {
+FILE* g_vrDiag = nullptr;
+bool g_vrDiagInit = false;
+bool g_vrDiagOn = false;
+std::mutex g_vrDiagMutex;
+void VrDiagInit()
+{
+	if (g_vrDiagInit) return;
+	g_vrDiagInit = true;
+	char buf[8] = {}; DWORD n = GetEnvironmentVariableA("MPCVR_DIAG", buf, sizeof(buf));
+	char tmp[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tmp);
+	g_vrDiagOn = (n && buf[0] == '1') || GetFileAttributesA((std::string(tmp) + "mpcvr-diag.enable").c_str()) != INVALID_FILE_ATTRIBUTES;
+	if (!g_vrDiagOn) return;
+	g_vrDiag = fopen((std::string(tmp) + "mpcvr-diag.log").c_str(), "a");
+	if (g_vrDiag) { fprintf(g_vrDiag, "MPCVR_DIAG_4K60_V5 ASYNC_QUEUE start tick=%lld\n", (long long)GetTickCount64()); fflush(g_vrDiag); }
+}
+void VrDiagLog(const char* fmt, ...)
+{
+	if (!g_vrDiag) return;
+	std::lock_guard<std::mutex> lock(g_vrDiagMutex);
+	va_list ap; va_start(ap, fmt); vfprintf(g_vrDiag, fmt, ap); va_end(ap); fflush(g_vrDiag);
+}
+}
+
+bool CMpcVideoRenderer::AsyncDiagEnabled()
+{
+	VrDiagInit();
+	return g_vrDiagOn;
+}
+
+HRESULT CMpcVideoRenderer::AsyncEnqueue(IMediaSample* pSample)
+{
+	const size_t kMaxQueue = 8;
+	{
+		std::lock_guard<std::mutex> lock(m_asyncMutex);
+		if (!m_asyncThread.joinable()) {
+			m_asyncStop = false;
+			m_asyncThread = std::thread(&CMpcVideoRenderer::AsyncWorker, this);
+		}
+		if (m_asyncQueue.size() >= kMaxQueue) {
+			// full: drop oldest queued frame, keep the newest
+			m_asyncQueue.front()->Release();
+			m_asyncQueue.pop_front();
+			m_asyncDropFull++;
+			VrDiagLog("QUEUE_DROP_FULL tick=%lld drop_full=%lld enq=%lld\n", (long long)GetTickCount64(), m_asyncDropFull, m_asyncEnq);
+		}
+		pSample->AddRef();
+		m_asyncQueue.push_back(pSample);
+		m_asyncEnq++;
+	}
+	m_asyncCv.notify_one();
+	return S_OK;
+}
+
+void CMpcVideoRenderer::AsyncClearQueue()
+{
+	std::deque<IMediaSample*> dropped;
+	{
+		std::lock_guard<std::mutex> lock(m_asyncMutex);
+		dropped.swap(m_asyncQueue);
+	}
+	for (auto* p : dropped) p->Release();
+	m_asyncCv.notify_all();
+}
+
+void CMpcVideoRenderer::AsyncStopWorker()
+{
+	{
+		std::lock_guard<std::mutex> lock(m_asyncMutex);
+		m_asyncStop = true;
+	}
+	m_asyncCv.notify_all();
+	if (m_asyncThread.joinable()) m_asyncThread.join();
+	AsyncClearQueue();
+}
+
+void CMpcVideoRenderer::AsyncWorker()
+{
+	for (;;) {
+		IMediaSample* pSample = nullptr;
+		size_t queuedBehind = 0;
+		{
+			std::unique_lock<std::mutex> lock(m_asyncMutex);
+			m_asyncCv.wait(lock, [&] { return m_asyncStop || !m_asyncQueue.empty(); });
+			if (m_asyncStop) return;
+			pSample = m_asyncQueue.front();
+			m_asyncQueue.pop_front();
+			queuedBehind = m_asyncQueue.size();
+		}
+
+		REFERENCE_TIME rtStart = 0, rtEnd = 0;
+		const bool bTimes = SUCCEEDED(pSample->GetTime(&rtStart, &rtEnd));
+
+		// wait until frame start on the reference clock; drop if late and newer queued
+		bool bDrop = false;
+		while (bTimes && m_pClock && m_State == State_Running && !m_bFlushing && !m_asyncStop) {
+			REFERENCE_TIME rtNow = 0;
+			if (FAILED(m_pClock->GetTime(&rtNow))) break;
+			const REFERENCE_TIME rtStream = rtNow - m_tStart;
+			if (rtEnd < rtStream - 1000000 && queuedBehind > 0) { // >100ms late, newer waiting
+				bDrop = true;
+				break;
+			}
+			if (rtStream >= rtStart - 20000) break; // render up to 2ms early
+			Sleep(1);
+		}
+
+		if (!bDrop && m_State == State_Running && !m_bFlushing && !m_asyncStop) {
+			CAutoLock cVideoLock(&m_InterfaceLock);
+			if (m_State == State_Running && !m_bFlushing) {
+				CAutoLock cRendererLock(&m_RendererLock);
+				Render(pSample);
+				m_asyncRendered++;
+				if ((m_asyncRendered % 600) == 0) {
+					VrDiagLog("ASYNC tick=%lld enq=%lld rendered=%lld drop_full=%lld drop_late=%lld queued=%zu\n",
+						(long long)GetTickCount64(), m_asyncEnq, m_asyncRendered, m_asyncDropFull, m_asyncDropLate, queuedBehind);
+				}
+			}
+		} else if (bDrop) {
+			m_asyncDropLate++;
+			VrDiagLog("QUEUE_DROP_LATE tick=%lld pts_ms=%lld drop_late=%lld queued=%zu\n",
+				(long long)GetTickCount64(), (long long)(rtStart / 10000), m_asyncDropLate, queuedBehind);
+		}
+		pSample->Release();
+
+		bool bEmpty = false;
+		{
+			std::lock_guard<std::mutex> lock(m_asyncMutex);
+			bEmpty = m_asyncQueue.empty();
+		}
+		if (bEmpty) SendEndOfStream();
+	}
+}
+
 HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 {
 	// override CBaseRenderer::Receive() for the implementation of the search during the pause
@@ -524,6 +668,10 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 	}
 
 	ASSERT(pSample);
+
+	if (m_State == State_Running && AsyncDiagEnabled()) {
+		return AsyncEnqueue(pSample);
+	}
 
 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
 
@@ -708,6 +856,7 @@ STDMETHODIMP CMpcVideoRenderer::Pause()
 	DLog(L"CMpcVideoRenderer::Pause()");
 
 	m_filterState = State_Paused;
+	AsyncClearQueue();
 
 	return CBaseVideoRenderer2::Pause();
 }
@@ -718,6 +867,7 @@ STDMETHODIMP CMpcVideoRenderer::Stop()
 
 	m_filterState = State_Stopped;
 	m_bValidBuffer = false;
+	AsyncClearQueue();
 
 	{
 		CAutoLock cRendererLock(&m_RendererLock);

@@ -23,6 +23,10 @@
 #include <mfidl.h>
 #include <dxva2api.h>
 #include <thread>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
 #include "renbase2.h"
 #include "IVideoRenderer.h"
 #include "DX9VideoProcessor.h"
@@ -327,6 +331,19 @@ public:
 	bool m_bFullScreen      = false;
 
 private:
+	// MPCVR_DIAG_4K60_V5 async receive queue (diag-gated trial)
+	std::deque<IMediaSample*> m_asyncQueue;
+	std::mutex m_asyncMutex;
+	std::condition_variable m_asyncCv;
+	std::thread m_asyncThread;
+	std::atomic_bool m_asyncStop{false};
+	long long m_asyncEnq = 0, m_asyncDropFull = 0, m_asyncDropLate = 0, m_asyncRendered = 0;
+	bool AsyncDiagEnabled();
+	HRESULT AsyncEnqueue(IMediaSample* pSample);
+	void AsyncWorker();
+	void AsyncClearQueue();
+	void AsyncStopWorker();
+
 	HRESULT Redraw();
 	void DoAfterChangingDevice();
 };
