@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V10 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V11 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -49,6 +49,7 @@ long long g_lastRecvTick=0,g_lastPresTick=0,g_lastSummary=0;
 long long g_presMaxMs=0,g_presSumMs=0,g_presCntSec=0,g_recvSec=0,g_presSec=0;
 long long g_recvGapMaxMs=0,g_copyMaxMs=0,g_copySumMs=0,g_renderMaxMs=0,g_renderSumMs=0;
 HANDLE g_frameLatencyWaitable=nullptr; long long g_waitSkip=0;
+ID3D11Query* g_fenceQuery=nullptr; bool g_fencePending=false; long long g_fenceTick=0,g_fenceDrop=0;
 // V10 per-step: 0 getbuf 1 clear/hdr 2 process 3 subtitles 4 stats/alpha 5 vblank 6 sync 7 waitable 8 present
 long long g_stepSum[9]={},g_stepMax[9]={},g_stepCnt=0;
 long long DiagNowMs(){ return (long long)GetTickCount64(); }
@@ -61,7 +62,7 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V10 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V11 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
@@ -1599,6 +1600,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 			HRESULT hrLat = E_FAIL;
 			if (SUCCEEDED(hrW)) {
 				hrLat = pSwapChain2->SetMaximumFrameLatency(1);
+				CComPtr<IDXGIDevice1> pDxgiDev1; if(SUCCEEDED(m_pDevice->QueryInterface(IID_PPV_ARGS(&pDxgiDev1)))) pDxgiDev1->SetMaximumFrameLatency(1);
 				g_frameLatencyWaitable = pSwapChain2->GetFrameLatencyWaitableObject();
 			}
 			DiagLog("SWAPCHAIN tick=%lld swap_effect=%d buffer_count=%u flags=0x%x qi_hr=0x%08lx latency_hr=0x%08lx waitable=%p\n",
@@ -2811,6 +2813,17 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		}
 	}
 
+	if (g_diagOn && g_fencePending && g_fenceQuery) {
+		BOOL done=FALSE; HRESULT qhr=m_pDeviceContext->GetData(g_fenceQuery,&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+		long long age=DiagNowMs()-g_fenceTick;
+		if (qhr==S_OK && done) { g_fencePending=false; }
+		else if (age>8) { // GPU still busy with previous frame: drop this frame instead of queueing more GPU work
+			g_fenceDrop++; g_skip++;
+			if(g_fenceDrop<=5||g_fenceDrop%60==0) DiagLog("FENCE_DROP tick=%lld fence_drop=%lld age_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n",DiagNowMs(),g_fenceDrop,age,(long long)(frameStartTime/10000),g_recv,g_pres,g_skip);
+			DiagSummary(DiagNowMs(),(long long)(frameStartTime/10000));
+			return S_FALSE;
+		}
+	}
 	if(g_diagOn) st[2]=DiagNowMs();
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_srcRect, m_videoRect, m_FieldDrawn == 2);
@@ -2920,6 +2933,11 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		DiagSummary(now, (long long)(frameStartTime/10000));
 	}
 	if(g_diagOn){st[9]=DiagNowMs(); long long d[9]; for(int i=0;i<9;i++)d[i]=st[i+1]-st[i]; DiagStep(d,(long long)(frameStartTime/10000));}
+	if (g_diagOn && SUCCEEDED(hr)) {
+		m_pDeviceContext->Flush();
+		if (!g_fenceQuery) { D3D11_QUERY_DESC qd={D3D11_QUERY_EVENT,0}; m_pDevice->CreateQuery(&qd,&g_fenceQuery); }
+		if (g_fenceQuery) { m_pDeviceContext->End(g_fenceQuery); m_pDeviceContext->Flush(); g_fencePending=true; g_fenceTick=DiagNowMs(); }
+	}
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
 
 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
