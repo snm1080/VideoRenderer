@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V15 Present dedicated thread timeout-drop + FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V16 Present dedicated thread timeout-drop + FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -69,7 +69,7 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V15 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V16 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; std::lock_guard<std::mutex> lk(g_diagMutex); va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
@@ -2745,7 +2745,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 			DiagLog("PRESENT_STALL_RECREATE tick=%lld age_ms=%lld pres_age_ms=%lld busy=%d cnt=%lld pts_ms=%lld recv=%lld pres=%lld\n", DiagNowMs(), age, presAge, g_presBusy?1:0, g_presRecreateCnt, (long long)(frameStartTime/10000), g_recv, g_pres);
 			g_presGen++; g_presBusy=false; g_presAbandonRelease=true; g_lastPresOkTick=DiagNowMs(); g_recvAtLastPresOk=g_recv;
 			HRESULT hrR;
-			if (g_presRecreateCnt >= 2) { // second stall: recreate device too
+			if (g_presRecreateCnt >= 1) { // V16 first stall: recreate device
 				m_nCurrentAdapter = (UINT)-1;
 				hrR = Init(m_hWnd, false);
 				DiagLog("PRESENT_STALL_DEVICE_RECREATE tick=%lld hr=0x%08lx cnt=%lld\n", DiagNowMs(), (unsigned long)hrR, g_presRecreateCnt);

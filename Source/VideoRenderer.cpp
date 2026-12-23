@@ -31,7 +31,7 @@
 #include "SubPic/XySubPicProvider.h"
 #include "SubPic/XySubPicQueueImpl.h"
 
-// MPCVR_DIAG_4K60_V15 WaitForRenderTime timing (same gate/log)
+// MPCVR_DIAG_4K60_V16 WaitForRenderTime timing (same gate/log)
 #include <cstdio>
 namespace { bool VrDiagOn(){ static int v=-1; if(v<0){ char tmp[MAX_PATH]={}; GetTempPathA(MAX_PATH,tmp); std::string en=std::string(tmp)+"mpcvr-diag.enable"; char buf[8]={}; DWORD n=GetEnvironmentVariableA("MPCVR_DIAG",buf,sizeof(buf)); v=((n&&buf[0]=='1')||GetFileAttributesA(en.c_str())!=INVALID_FILE_ATTRIBUTES)?1:0; } return v==1; }
 void VrDiagLog(const char* fmt,...){ char tmp[MAX_PATH]={}; GetTempPathA(MAX_PATH,tmp); std::string path=std::string(tmp)+"mpcvr-diag.log"; FILE* f=fopen(path.c_str(),"a"); if(!f)return; va_list ap; va_start(ap,fmt); vfprintf(f,fmt,ap); va_end(ap); fclose(f); } }
