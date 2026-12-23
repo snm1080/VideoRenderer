@@ -20,10 +20,6 @@
 
 #include "stdafx.h"
 #include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstdarg>
 #include <optional>
 #include <evr.h> // for MR_VIDEO_ACCELERATION_SERVICE, because the <mfapi.h> does not contain it
 #include <Mferror.h>
@@ -315,8 +311,6 @@ CMpcVideoRenderer::~CMpcVideoRenderer()
 {
 	DLog(L"CMpcVideoRenderer::~CMpcVideoRenderer()");
 
-	AsyncStopWorker();
-
 	UnregisterClassW(g_szClassName, g_hInst);
 
 	if (m_hWndParentMain) {
@@ -341,7 +335,6 @@ void CMpcVideoRenderer::NewSegment(REFERENCE_TIME startTime)
 	DLog(L"CMpcVideoRenderer::NewSegment()");
 
 	m_rtStartTime = startTime;
-	m_asyncClockGen++;
 }
 
 HRESULT CMpcVideoRenderer::BeginFlush()
@@ -349,7 +342,6 @@ HRESULT CMpcVideoRenderer::BeginFlush()
 	DLog(L"CMpcVideoRenderer::BeginFlush()");
 
 	m_bFlushing = true;
-	AsyncClearQueue();
 	return __super::BeginFlush();
 }
 
@@ -522,253 +514,6 @@ HRESULT CMpcVideoRenderer::DoRenderSample(IMediaSample* pSample)
 	return hr;
 }
 
-
-// MPCVR_DIAG_4K60_V8 async receive queue: Receive() enqueues with bounded backpressure so
-// decoder Deliver() no longer blocks in WaitForRenderTime/Render. V8 paces the
-// worker with its own monotonic clock anchored at the first frame / after a
-// seek (flush, pause, stop, new segment, pts discontinuity): in the V7 log the
-// reference clock froze (stream stuck at 70936ms after pts reset to ~15ms), so
-// every frame was >100ms "late" against it and dropped. Reference time is now
-// logged only (ref_ms) for comparison.
-namespace {
-FILE* g_vrDiag = nullptr;
-bool g_vrDiagInit = false;
-bool g_vrDiagOn = false;
-std::mutex g_vrDiagMutex;
-void VrDiagInit()
-{
-	if (g_vrDiagInit) return;
-	g_vrDiagInit = true;
-	char buf[8] = {}; DWORD n = GetEnvironmentVariableA("MPCVR_DIAG", buf, sizeof(buf));
-	char tmp[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tmp);
-	g_vrDiagOn = (n && buf[0] == '1') || GetFileAttributesA((std::string(tmp) + "mpcvr-diag.enable").c_str()) != INVALID_FILE_ATTRIBUTES;
-	if (!g_vrDiagOn) return;
-	g_vrDiag = fopen((std::string(tmp) + "mpcvr-diag.log").c_str(), "a");
-	if (g_vrDiag) { fprintf(g_vrDiag, "MPCVR_DIAG_4K60_V8 ASYNC_QUEUE start tick=%lld\n", (long long)GetTickCount64()); fflush(g_vrDiag); }
-}
-void VrDiagLog(const char* fmt, ...)
-{
-	if (!g_vrDiag) return;
-	std::lock_guard<std::mutex> lock(g_vrDiagMutex);
-	va_list ap; va_start(ap, fmt); vfprintf(g_vrDiag, fmt, ap); va_end(ap); fflush(g_vrDiag);
-}
-}
-
-extern std::atomic<long long> g_vrPresentCount; // successful Present() count, DX11VideoProcessor.cpp
-
-bool CMpcVideoRenderer::AsyncDiagEnabled()
-{
-	VrDiagInit();
-	return g_vrDiagOn;
-}
-
-HRESULT CMpcVideoRenderer::AsyncEnqueue(IMediaSample* pSample)
-{
-	const size_t kMaxQueue = 8;
-	{
-		std::unique_lock<std::mutex> lock(m_asyncMutex);
-		if (!m_asyncThread.joinable()) {
-			m_asyncStop = false;
-			m_asyncThread = std::thread(&CMpcVideoRenderer::AsyncWorker, this);
-		}
-		// V6 backpressure: V5 accepted instantly, decoder raced to ~100fps,
-		// queue held frames far ahead of the clock and the worker waited on
-		// each future pts (rendered ~1 frame per doubling interval).
-		// Block Receive while full (bounded) so decoder paces to render rate.
-		const ULONGLONG waitStart = GetTickCount64();
-		while (m_asyncQueue.size() >= kMaxQueue && !m_asyncStop && !m_bFlushing
-				&& m_State == State_Running && GetTickCount64() - waitStart < 200) {
-			m_asyncSpaceCv.wait_for(lock, std::chrono::milliseconds(10));
-		}
-		if (m_asyncQueue.size() >= kMaxQueue) {
-			// still full after bounded wait: drop oldest, keep newest
-			m_asyncQueue.front()->Release();
-			m_asyncQueue.pop_front();
-			m_asyncDropFull++;
-			if (m_asyncDropFull == 1 || (m_asyncDropFull % 600) == 0) {
-				VrDiagLog("QUEUE_DROP_FULL tick=%lld drop_full=%lld enq=%lld rendered=%lld\n", (long long)GetTickCount64(), m_asyncDropFull, m_asyncEnq, m_asyncRendered);
-			}
-		}
-		pSample->AddRef();
-		m_asyncQueue.push_back(pSample);
-		m_asyncEnq++;
-	}
-	m_asyncCv.notify_one();
-	return S_OK;
-}
-
-void CMpcVideoRenderer::AsyncClearQueue()
-{
-	m_asyncClockGen++; // next frame re-anchors the own monotonic clock
-	std::deque<IMediaSample*> dropped;
-	{
-		std::lock_guard<std::mutex> lock(m_asyncMutex);
-		dropped.swap(m_asyncQueue);
-	}
-	for (auto* p : dropped) p->Release();
-	m_asyncCv.notify_all();
-	m_asyncSpaceCv.notify_all();
-}
-
-void CMpcVideoRenderer::AsyncStopWorker()
-{
-	{
-		std::lock_guard<std::mutex> lock(m_asyncMutex);
-		m_asyncStop = true;
-	}
-	m_asyncCv.notify_all();
-	m_asyncSpaceCv.notify_all();
-	if (m_asyncThread.joinable()) m_asyncThread.join();
-	AsyncClearQueue();
-}
-
-void CMpcVideoRenderer::AsyncWorker()
-{
-	VrDiagLog("ASYNC_WORKER_START tick=%lld\n", (long long)GetTickCount64());
-	ULONGLONG lastHeartbeat = GetTickCount64();
-	// V8 own monotonic clock: stream time = anchorPts + (tick - anchorTick).
-	// Anchored at the first frame and re-anchored after seek/flush/pause/stop
-	// (m_asyncClockGen), on pts discontinuity, and when a late frame is the
-	// newest available (queue empty) so a stall cannot make every following
-	// frame permanently late. The reference clock is never used for pacing:
-	// it froze in the V7 log while pts reset after a seek.
-	bool bAnchored = false;
-	REFERENCE_TIME rtAnchorPts = 0;
-	ULONGLONG anchorTick = 0;
-	REFERENCE_TIME rtLastPts = 0;
-	bool bHaveLastPts = false;
-	long long seenClockGen = m_asyncClockGen.load();
-	for (;;) {
-		IMediaSample* pSample = nullptr;
-		{
-			std::unique_lock<std::mutex> lock(m_asyncMutex);
-			m_asyncWorkerState = 0;
-			if (!m_asyncCv.wait_for(lock, std::chrono::milliseconds(1000),
-					[&] { return m_asyncStop || !m_asyncQueue.empty(); })) {
-				// idle heartbeat
-				VrDiagLog("ASYNC_HEARTBEAT tick=%lld state=idle enq=%lld rendered=%lld drop_full=%lld drop_late=%lld drop_future=%lld early=%lld pres=%lld queued=%zu last_pts_ms=%lld last_stream_ms=%lld ref_ms=%lld anchors=%lld\n",
-					(long long)GetTickCount64(), m_asyncEnq, m_asyncRendered, m_asyncDropFull, m_asyncDropLate, m_asyncDropFuture, m_asyncEarlyRender, g_vrPresentCount.load(),
-					m_asyncQueue.size(), m_asyncLastPtsMs.load(), m_asyncLastStreamMs.load(), m_asyncRefStreamMs.load(), m_asyncAnchors);
-				continue;
-			}
-			if (m_asyncStop) return;
-			pSample = m_asyncQueue.front();
-			m_asyncQueue.pop_front();
-		}
-		m_asyncSpaceCv.notify_one();
-
-		REFERENCE_TIME rtStart = 0, rtEnd = 0;
-		const bool bTimes = SUCCEEDED(pSample->GetTime(&rtStart, &rtEnd));
-		if (bTimes) m_asyncLastPtsMs = (long long)(rtStart / 10000);
-
-		// V8 own-clock pacing: render when own stream time is within
-		// [-2ms, rtEnd+100ms] of the frame. >100ms late drops only while
-		// a newer frame is queued (catch up through the backlog); if the
-		// queue is empty this frame is the newest available, so re-anchor
-		// to it and render instead of dropping forever after a stall.
-		// A frame >500ms ahead of the own clock means the anchor base no
-		// longer matches (seek without flush): re-anchor, never drop_future.
-		bool bDrop = false;
-		bool bDropFuture = false;
-		m_asyncWorkerState = 1;
-		if (bTimes) {
-			const long long gen = m_asyncClockGen.load();
-			const char* anchorReason = nullptr;
-			if (!bAnchored) anchorReason = "first";
-			else if (gen != seenClockGen) anchorReason = "seek";
-			else if (bHaveLastPts && (rtStart < rtLastPts - 1000000 || rtStart > rtLastPts + 20000000)) anchorReason = "discontinuity";
-			seenClockGen = gen;
-			if (anchorReason) {
-				rtAnchorPts = rtStart;
-				anchorTick = GetTickCount64();
-				bAnchored = true;
-				m_asyncAnchors++;
-				VrDiagLog("CLOCK_ANCHOR tick=%lld reason=%s pts_ms=%lld anchors=%lld\n",
-					(long long)anchorTick, anchorReason, (long long)(rtStart / 10000), m_asyncAnchors);
-			}
-			rtLastPts = rtStart;
-			bHaveLastPts = true;
-		}
-		while (bTimes && bAnchored && m_State == State_Running && !m_bFlushing && !m_asyncStop) {
-			const ULONGLONG nowTick = GetTickCount64();
-			const REFERENCE_TIME rtStream = rtAnchorPts + (REFERENCE_TIME)(nowTick - anchorTick) * 10000;
-			m_asyncLastStreamMs = (long long)(rtStream / 10000);
-			if (m_pClock) { // diag only: prove reference frozen vs own clock
-				REFERENCE_TIME rtNow = 0;
-				if (SUCCEEDED(m_pClock->GetTime(&rtNow))) m_asyncRefStreamMs = (long long)((rtNow - m_tStart) / 10000);
-			}
-			if (rtStream - rtEnd > 1000000) { // >100ms late vs own clock
-				size_t queued = 0;
-				{
-					std::lock_guard<std::mutex> lock(m_asyncMutex);
-					queued = m_asyncQueue.size();
-				}
-				if (queued > 0) { bDrop = true; break; } // newer frame waiting: catch up
-				rtAnchorPts = rtStart; // newest available: re-anchor and render
-				anchorTick = nowTick;
-				m_asyncAnchors++;
-				VrDiagLog("CLOCK_ANCHOR tick=%lld reason=late-empty pts_ms=%lld stream_ms=%lld anchors=%lld\n",
-					(long long)nowTick, (long long)(rtStart / 10000), (long long)(rtStream / 10000), m_asyncAnchors);
-				break;
-			}
-			if (rtStart - rtStream > 5000000) { // >500ms ahead: anchor base mismatch
-				rtAnchorPts = rtStart;
-				anchorTick = nowTick;
-				m_asyncAnchors++;
-				VrDiagLog("CLOCK_ANCHOR tick=%lld reason=future pts_ms=%lld stream_ms=%lld anchors=%lld\n",
-					(long long)nowTick, (long long)(rtStart / 10000), (long long)(rtStream / 10000), m_asyncAnchors);
-				break;
-			}
-			if (rtStream >= rtStart - 20000) break; // near clock: render (<=2ms early)
-			Sleep(1);
-		}
-
-		if (!bDrop && !bDropFuture && m_State == State_Running && !m_bFlushing && !m_asyncStop) {
-			m_asyncWorkerState = 2;
-			CAutoLock cVideoLock(&m_InterfaceLock);
-			if (m_State == State_Running && !m_bFlushing) {
-				CAutoLock cRendererLock(&m_RendererLock);
-				Render(pSample);
-				m_asyncRendered++;
-			}
-		} else if (bDrop) {
-			m_asyncDropLate++;
-			if (m_asyncDropLate == 1 || (m_asyncDropLate % 600) == 0) {
-				VrDiagLog("QUEUE_DROP_LATE tick=%lld pts_ms=%lld stream_ms=%lld drop_late=%lld pres=%lld\n",
-					(long long)GetTickCount64(), (long long)(rtStart / 10000), m_asyncLastStreamMs.load(), m_asyncDropLate, g_vrPresentCount.load());
-			}
-		} else if (bDropFuture) {
-			m_asyncDropFuture++;
-			if (m_asyncDropFuture == 1 || (m_asyncDropFuture % 600) == 0) {
-				VrDiagLog("QUEUE_DROP_FUTURE tick=%lld pts_ms=%lld stream_ms=%lld drop_future=%lld pres=%lld\n",
-					(long long)GetTickCount64(), (long long)(rtStart / 10000), m_asyncLastStreamMs.load(), m_asyncDropFuture, g_vrPresentCount.load());
-			}
-		}
-		pSample->Release();
-		m_asyncHeartbeatTick = (long long)GetTickCount64();
-
-		const ULONGLONG now = GetTickCount64();
-		if (now - lastHeartbeat >= 1000) {
-			lastHeartbeat = now;
-			size_t queued = 0;
-			{
-				std::lock_guard<std::mutex> lock(m_asyncMutex);
-				queued = m_asyncQueue.size();
-			}
-			VrDiagLog("ASYNC_HEARTBEAT tick=%lld state=%d enq=%lld rendered=%lld drop_full=%lld drop_late=%lld drop_future=%lld early=%lld pres=%lld queued=%zu last_pts_ms=%lld last_stream_ms=%lld ref_ms=%lld anchors=%lld\n",
-				(long long)now, m_asyncWorkerState.load(), m_asyncEnq, m_asyncRendered, m_asyncDropFull, m_asyncDropLate, m_asyncDropFuture, m_asyncEarlyRender, g_vrPresentCount.load(),
-				queued, m_asyncLastPtsMs.load(), m_asyncLastStreamMs.load(), m_asyncRefStreamMs.load(), m_asyncAnchors);
-		}
-
-		bool bEmpty = false;
-		{
-			std::lock_guard<std::mutex> lock(m_asyncMutex);
-			bEmpty = m_asyncQueue.empty();
-		}
-		if (bEmpty) SendEndOfStream();
-	}
-}
-
 HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 {
 	// override CBaseRenderer::Receive() for the implementation of the search during the pause
@@ -779,10 +524,6 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 	}
 
 	ASSERT(pSample);
-
-	if (m_State == State_Running && AsyncDiagEnabled()) {
-		return AsyncEnqueue(pSample);
-	}
 
 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
 
@@ -967,7 +708,6 @@ STDMETHODIMP CMpcVideoRenderer::Pause()
 	DLog(L"CMpcVideoRenderer::Pause()");
 
 	m_filterState = State_Paused;
-	AsyncClearQueue();
 
 	return CBaseVideoRenderer2::Pause();
 }
@@ -978,7 +718,6 @@ STDMETHODIMP CMpcVideoRenderer::Stop()
 
 	m_filterState = State_Stopped;
 	m_bValidBuffer = false;
-	AsyncClearQueue();
 
 	{
 		CAutoLock cRendererLock(&m_RendererLock);

@@ -23,10 +23,6 @@
 #include <mfidl.h>
 #include <dxva2api.h>
 #include <thread>
-#include <deque>
-#include <mutex>
-#include <condition_variable>
-#include <atomic>
 #include "renbase2.h"
 #include "IVideoRenderer.h"
 #include "DX9VideoProcessor.h"
@@ -331,29 +327,6 @@ public:
 	bool m_bFullScreen      = false;
 
 private:
-	// MPCVR_DIAG_4K60_V8 async receive queue (diag-gated trial)
-	std::deque<IMediaSample*> m_asyncQueue;
-	std::mutex m_asyncMutex;
-	std::condition_variable m_asyncCv;
-	std::condition_variable m_asyncSpaceCv;
-	std::thread m_asyncThread;
-	std::atomic_bool m_asyncStop{false};
-	long long m_asyncEnq = 0, m_asyncDropFull = 0, m_asyncDropLate = 0, m_asyncRendered = 0;
-	long long m_asyncEarlyRender = 0;
-	long long m_asyncDropFuture = 0;
-	std::atomic<long long> m_asyncHeartbeatTick{0};
-	std::atomic<long long> m_asyncLastPtsMs{-1};
-	std::atomic<long long> m_asyncLastStreamMs{-1};
-	std::atomic<int> m_asyncWorkerState{0}; // 0 idle, 1 clock-wait, 2 rendering
-	std::atomic<long long> m_asyncClockGen{0}; // bumped on flush/pause/stop/new segment: worker re-anchors own clock
-	std::atomic<long long> m_asyncRefStreamMs{-1}; // reference-clock stream ms, diag only (frozen in V7 log)
-	long long m_asyncAnchors = 0;
-	bool AsyncDiagEnabled();
-	HRESULT AsyncEnqueue(IMediaSample* pSample);
-	void AsyncWorker();
-	void AsyncClearQueue();
-	void AsyncStopWorker();
-
 	HRESULT Redraw();
 	void DoAfterChangingDevice();
 };

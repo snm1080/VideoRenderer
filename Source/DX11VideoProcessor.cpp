@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V8 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V9 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -59,7 +59,7 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V8 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V9 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
@@ -76,7 +76,6 @@ void DiagSummary(long long now,long long pts_ms){
 }
 }
 
-std::atomic<long long> g_vrPresentCount{0}; // V7: successful Present() count, read by async worker heartbeat
 bool g_bPresent = false;
 bool g_bCreateSwapChain = false;
 HWND g_hWnd = nullptr;
@@ -2896,7 +2895,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 			g_skip++;
 			if (g_skip <= 5 || g_skip % 60 == 0) DiagLog("PRESENT_SKIP tick=%lld dur_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", now, dur, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
 			hr = S_FALSE; // dropped, not an error: keep graph running
-		} else if (SUCCEEDED(hr)) { g_pres++; g_presSec++; g_vrPresentCount++; } else g_fail++;
+		} else if (SUCCEEDED(hr)) { g_pres++; g_presSec++; } else g_fail++;
 		g_presCntSec++; g_presSumMs += dur; if (dur > g_presMaxMs) g_presMaxMs = dur;
 		if (dur > 50 || FAILED(hr)) DiagLog("PRESENT tick=%lld start=%lld dur_ms=%lld hr=0x%08lx pts_ms=%lld recv=%lld pres=%lld skip=%lld fail=%lld\n", now, diagPresStart, dur, (unsigned long)hr, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip, g_fail);
 		g_lastPresTick = now;
