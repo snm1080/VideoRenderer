@@ -22,6 +22,29 @@
 #include "CustomAllocator.h"
 #include "Helper.h"
 #include "VideoRendererInputPin.h"
+// MPCVR_DIAG_4K60_V4 allocator GetBuffer wait (same gate/log as DX11VideoProcessor)
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+namespace {
+bool AllocDiagOn() {
+    static int on = -1;
+    if (on < 0) {
+        char buf[8] = {}; DWORD n = GetEnvironmentVariableA("MPCVR_DIAG", buf, sizeof(buf));
+        char tmp[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tmp);
+        on = ((n && buf[0] == '1') || GetFileAttributesA((std::string(tmp) + "mpcvr-diag.enable").c_str()) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+    }
+    return on == 1;
+}
+void AllocDiagLog(long long start, long long dur, long hr) {
+    char tmp[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tmp);
+    if (FILE* f = fopen((std::string(tmp) + "mpcvr-diag.log").c_str(), "a")) {
+        fprintf(f, "ALLOC_GETBUFFER_WAIT tick=%lld start=%lld dur_ms=%lld hr=0x%08lx path=custom\n",
+                (long long)GetTickCount64(), start, dur, (unsigned long)hr);
+        fclose(f);
+    }
+}
+}
 
 CCustomMediaSample::CCustomMediaSample(LPCTSTR pName, CBaseAllocator *pAllocator, HRESULT *phr, LPBYTE pBuffer, LONG length)
 	: CMediaSampleSideData(pName, pAllocator, phr, pBuffer, length)
@@ -157,7 +180,12 @@ STDMETHODIMP CCustomAllocator::SetProperties(__in ALLOCATOR_PROPERTIES* pRequest
 
 HRESULT CCustomAllocator::GetBuffer(IMediaSample** ppBuffer, REFERENCE_TIME* pStartTime, REFERENCE_TIME* pEndTime, DWORD dwFlags)
 {
+	const long long diagStart = AllocDiagOn() ? (long long)GetTickCount64() : 0;
 	HRESULT hr = __super::GetBuffer(ppBuffer, pStartTime, pEndTime, dwFlags);
+	if (diagStart) {
+		const long long dur = (long long)GetTickCount64() - diagStart;
+		if (dur > 20 || FAILED(hr)) AllocDiagLog(diagStart, dur, (long)hr);
+	}
 
 	if (SUCCEEDED(hr) && m_pNewMT) {
 		DLog(L"CCustomAllocator::GetBuffer() : Set new media type for MediaSample\n{}", MediaType2Str(m_pNewMT.get()));

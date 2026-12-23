@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V3 FLIP_DISCARD waitable trial (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V4 FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -47,6 +47,7 @@ FILE* g_diag=nullptr; bool g_diagInit=false; bool g_diagOn=false;
 long long g_recv=0,g_pres=0,g_skip=0,g_fail=0;
 long long g_lastRecvTick=0,g_lastPresTick=0,g_lastSummary=0;
 long long g_presMaxMs=0,g_presSumMs=0,g_presCntSec=0,g_recvSec=0,g_presSec=0;
+long long g_recvGapMaxMs=0,g_copyMaxMs=0,g_copySumMs=0,g_renderMaxMs=0,g_renderSumMs=0;
 HANDLE g_frameLatencyWaitable=nullptr; long long g_waitSkip=0;
 long long DiagNowMs(){ return (long long)GetTickCount64(); }
 void DiagInit(){
@@ -58,18 +59,20 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V3 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V4 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
 }
 void DiagSummary(long long now,long long pts_ms){
  if(now-g_lastSummary<1000) return;
- DiagLog("tick=%lld recv=%lld pres=%lld skip=%lld fail=%lld recv_s=%lld pres_s=%lld pres_avg_ms=%lld pres_max_ms=%lld last_recv_age_ms=%lld last_pres_age_ms=%lld pts_ms=%lld\n",
+ DiagLog("tick=%lld recv=%lld pres=%lld skip=%lld fail=%lld recv_s=%lld pres_s=%lld pres_avg_ms=%lld pres_max_ms=%lld last_recv_age_ms=%lld last_pres_age_ms=%lld pts_ms=%lld recv_gap_max_ms=%lld copy_avg_ms=%lld copy_max_ms=%lld render_avg_ms=%lld render_max_ms=%lld\n",
   now,g_recv,g_pres,g_skip,g_fail,g_recvSec,g_presSec,
   g_presCntSec?g_presSumMs/g_presCntSec:0,g_presMaxMs,
-  g_lastRecvTick?now-g_lastRecvTick:-1,g_lastPresTick?now-g_lastPresTick:-1,pts_ms);
+  g_lastRecvTick?now-g_lastRecvTick:-1,g_lastPresTick?now-g_lastPresTick:-1,pts_ms,
+  g_recvGapMaxMs,g_recvSec?g_copySumMs/g_recvSec:0,g_copyMaxMs,g_recvSec?g_renderSumMs/g_recvSec:0,g_renderMaxMs);
  g_lastSummary=now; g_recvSec=g_presSec=g_presCntSec=g_presSumMs=g_presMaxMs=0;
+ g_recvGapMaxMs=g_copyMaxMs=g_copySumMs=g_renderMaxMs=g_renderSumMs=0;
 }
 }
 
@@ -2195,14 +2198,17 @@ BOOL CDX11VideoProcessor::GetAlignmentSize(const CMediaType& mt, SIZE& Size)
 HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 {
 	DiagInit();
-	if (g_diagOn) {
-		long long now = DiagNowMs();
-		if (g_lastRecvTick && now - g_lastRecvTick > 100) DiagLog("RECV_GAP tick=%lld gap_ms=%lld recv=%lld pres=%lld\n", now, now-g_lastRecvTick, g_recv, g_pres);
-		g_recv++; g_recvSec++; g_lastRecvTick = now;
-	}
 	REFERENCE_TIME rtStart, rtEnd;
 	if (FAILED(pSample->GetTime(&rtStart, &rtEnd))) {
 		rtStart = m_pFilter->m_FrameStats.GeTimestamp();
+	}
+	long long diagRecvTick = 0;
+	if (g_diagOn) {
+		long long now = DiagNowMs(); diagRecvTick = now;
+		long long gap = g_lastRecvTick ? now - g_lastRecvTick : 0;
+		if (gap > g_recvGapMaxMs) g_recvGapMaxMs = gap;
+		if (g_lastRecvTick && gap > 100) DiagLog("RECV_GAP tick=%lld gap_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", now, gap, (long long)(rtStart/10000), g_recv, g_pres, g_skip);
+		g_recv++; g_recvSec++; g_lastRecvTick = now;
 	}
 	const REFERENCE_TIME rtFrameDur = m_pFilter->m_FrameStats.GetAverageFrameDuration();
 	rtEnd = rtStart + rtFrameDur;
@@ -2211,6 +2217,12 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 	CRefTime rtClock(rtStart);
 
 	HRESULT hr = CopySample(pSample);
+	if (g_diagOn) {
+		long long now = DiagNowMs(); long long dur = now - diagRecvTick;
+		g_copySumMs += dur; if (dur > g_copyMaxMs) g_copyMaxMs = dur;
+		if (dur > 50 || FAILED(hr)) DiagLog("COPY_SLOW tick=%lld start=%lld dur_ms=%lld hr=0x%08lx pts_ms=%lld recv=%lld pres=%lld\n", now, diagRecvTick, dur, (unsigned long)hr, (long long)(rtStart/10000), g_recv, g_pres);
+		diagRecvTick = now;
+	}
 	if (FAILED(hr)) {
 		m_RenderStats.failed++;
 		return hr;
@@ -2218,6 +2230,11 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 
 	// always Render(1) a frame after CopySample()
 	hr = Render(1, rtStart);
+	if (g_diagOn) {
+		long long now = DiagNowMs(); long long dur = now - diagRecvTick;
+		g_renderSumMs += dur; if (dur > g_renderMaxMs) g_renderMaxMs = dur;
+		if (dur > 50) DiagLog("RENDER_SLOW tick=%lld start=%lld dur_ms=%lld hr=0x%08lx pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", now, diagRecvTick, dur, (unsigned long)hr, (long long)(rtStart/10000), g_recv, g_pres, g_skip);
+	}
 	m_pFilter->m_DrawStats.Add(GetPreciseTick());
 	if (m_pFilter->m_filterState == State_Running) {
 		m_pFilter->StreamTime(rtClock);
