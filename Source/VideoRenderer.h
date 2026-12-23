@@ -331,13 +331,19 @@ public:
 	bool m_bFullScreen      = false;
 
 private:
-	// MPCVR_DIAG_4K60_V5 async receive queue (diag-gated trial)
+	// MPCVR_DIAG_4K60_V6 async receive queue (diag-gated trial)
 	std::deque<IMediaSample*> m_asyncQueue;
 	std::mutex m_asyncMutex;
 	std::condition_variable m_asyncCv;
+	std::condition_variable m_asyncSpaceCv;
 	std::thread m_asyncThread;
 	std::atomic_bool m_asyncStop{false};
 	long long m_asyncEnq = 0, m_asyncDropFull = 0, m_asyncDropLate = 0, m_asyncRendered = 0;
+	long long m_asyncEarlyRender = 0;
+	std::atomic<long long> m_asyncHeartbeatTick{0};
+	std::atomic<long long> m_asyncLastPtsMs{-1};
+	std::atomic<long long> m_asyncLastStreamMs{-1};
+	std::atomic<int> m_asyncWorkerState{0}; // 0 idle, 1 clock-wait, 2 rendering
 	bool AsyncDiagEnabled();
 	HRESULT AsyncEnqueue(IMediaSample* pSample);
 	void AsyncWorker();

@@ -22,7 +22,7 @@
 #include "CustomAllocator.h"
 #include "Helper.h"
 #include "VideoRendererInputPin.h"
-// MPCVR_DIAG_4K60_V5 allocator GetBuffer wait (same gate/log as DX11VideoProcessor)
+// MPCVR_DIAG_4K60_V6 allocator GetBuffer wait (same gate/log as DX11VideoProcessor)
 #include <cstdio>
 #include <cstdlib>
 #include <string>
