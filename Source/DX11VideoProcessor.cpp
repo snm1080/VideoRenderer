@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V13 Present dedicated thread timeout-drop + FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V14 Present dedicated thread timeout-drop + FLIP_DISCARD waitable trial (V3 behavior) + recv/copy/render timestamps (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -68,7 +68,7 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V13 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V14 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; std::lock_guard<std::mutex> lk(g_diagMutex); va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
@@ -95,7 +95,8 @@ void DiagSummary(long long now,long long pts_ms){
 // blocked in the driver (observed 500ms), subsequent frames are dropped at
 // Render entry (PRESENT_BUSY_DROP) without touching the back buffer, so the
 // decoder/graph never stalls behind Present. Single in-flight Present only.
-struct PresJob{ IDXGISwapChain1* sc=nullptr; long long pts_ms=0; long long submitTick=0; };
+struct PresJob{ IDXGISwapChain1* sc=nullptr; long long pts_ms=0; long long submitTick=0; long long gen=0; };
+std::atomic<long long> g_presGen{0}; long long g_presRecreateCnt=0,g_presLastRecreate=0; bool g_presAbandonRelease=false;
 std::mutex g_presMutex; std::condition_variable g_presCv;
 PresJob g_presJob; bool g_presHasJob=false; bool g_presThreadStarted=false;
 std::atomic<long long> g_presSubmitTick{0};
@@ -117,7 +118,7 @@ void PresThreadMain(){
   if(dur>50||FAILED(hr)) DiagLog("PRESENT_ASYNC tick=%lld start=%lld dur_ms=%lld hr=0x%08lx pts_ms=%lld recv=%lld pres=%lld skip=%lld fail=%lld busy_drop=%lld\n",now,start,dur,(unsigned long)hr,job.pts_ms,g_recv,g_pres,g_skip,g_fail,g_presBusyDrop);
   g_lastPresTick=now;
   job.sc->Release();
-  g_presBusy=false;
+  if(job.gen==(long long)g_presGen) g_presBusy=false; // V14: abandoned job must not clear new generation
  }
 }
 bool PresSubmit(IDXGISwapChain1* sc,long long pts_ms){
@@ -125,7 +126,7 @@ bool PresSubmit(IDXGISwapChain1* sc,long long pts_ms){
    if(!g_presThreadStarted){ g_presThreadStarted=true; std::thread(PresThreadMain).detach(); }
    if(g_presHasJob||g_presBusy) return false;
    sc->AddRef(); g_presJob.sc=sc; g_presJob.pts_ms=pts_ms; g_presJob.submitTick=DiagNowMs();
-   g_presSubmitTick=g_presJob.submitTick; g_presBusy=true; g_presHasJob=true; }
+   g_presSubmitTick=g_presJob.submitTick; g_presJob.gen=g_presGen; g_presBusy=true; g_presHasJob=true; }
  g_presCv.notify_one(); return true;
 }
 void PresWaitIdle(DWORD timeoutMs){
@@ -862,9 +863,9 @@ void CDX11VideoProcessor::ReleaseDevice()
 
 void CDX11VideoProcessor::ReleaseSwapChain()
 {
-	if (g_diagOn) PresWaitIdle(2000); // V13: don't tear down under in-flight Present
+	if (g_diagOn && !g_presAbandonRelease) PresWaitIdle(2000);
 	if (g_frameLatencyWaitable) { CloseHandle(g_frameLatencyWaitable); g_frameLatencyWaitable = nullptr; }
-	if (m_pDXGISwapChain1) {
+	if (m_pDXGISwapChain1 && !g_presAbandonRelease) {
 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
 	}
 	m_pDXGIOutput.Release();
@@ -2733,7 +2734,25 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
 {
 	long long st[10]={}; if(g_diagOn) st[0]=DiagNowMs();
-	if (g_diagOn && g_presBusy) { // V13: Present blocked in driver; drop without touching back buffer
+	if (g_diagOn && g_presBusy) { // V14: Present stall >500ms -> abandon old swapchain, recreate
+		long long age = DiagNowMs()-(long long)g_presSubmitTick;
+		if (age > 500 && DiagNowMs()-g_presLastRecreate > 5000) {
+			g_presLastRecreate = DiagNowMs(); g_presRecreateCnt++;
+			DiagLog("PRESENT_STALL_RECREATE tick=%lld age_ms=%lld cnt=%lld pts_ms=%lld recv=%lld pres=%lld\n", DiagNowMs(), age, g_presRecreateCnt, (long long)(frameStartTime/10000), g_recv, g_pres);
+			g_presGen++; g_presBusy=false; g_presAbandonRelease=true;
+			HRESULT hrR;
+			if (g_presRecreateCnt >= 2) { // second stall: recreate device too
+				m_nCurrentAdapter = (UINT)-1;
+				hrR = Init(m_hWnd, false);
+				DiagLog("PRESENT_STALL_DEVICE_RECREATE tick=%lld hr=0x%08lx cnt=%lld\n", DiagNowMs(), (unsigned long)hrR, g_presRecreateCnt);
+				if (SUCCEEDED(hrR)) hrR = InitSwapChain(false);
+			} else {
+				hrR = InitSwapChain(false);
+			}
+			g_presAbandonRelease=false;
+			DiagLog("PRESENT_STALL_RECREATE_DONE tick=%lld hr=0x%08lx cnt=%lld swapchain=%p\n", DiagNowMs(), (unsigned long)hrR, g_presRecreateCnt, (void*)m_pDXGISwapChain1.p);
+			return S_FALSE;
+		}
 		g_presBusyDrop++; g_skip++;
 		if (g_presBusyDrop <= 5 || g_presBusyDrop % 60 == 0) DiagLog("PRESENT_BUSY_DROP tick=%lld busy_drop=%lld busy_age_ms=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", DiagNowMs(), g_presBusyDrop, DiagNowMs()-(long long)g_presSubmitTick, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
 		DiagSummary(DiagNowMs(), (long long)(frameStartTime/10000));
