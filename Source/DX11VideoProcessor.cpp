@@ -38,7 +38,7 @@
 #include "../external/minhook/include/MinHook.h"
 
 
-// MPCVR_DIAG_4K60_V2 Present nonblocking trial (gated by diag enable) + diag log
+// MPCVR_DIAG_4K60_V3 FLIP_DISCARD waitable trial (gated by diag enable) + diag log
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -47,6 +47,7 @@ FILE* g_diag=nullptr; bool g_diagInit=false; bool g_diagOn=false;
 long long g_recv=0,g_pres=0,g_skip=0,g_fail=0;
 long long g_lastRecvTick=0,g_lastPresTick=0,g_lastSummary=0;
 long long g_presMaxMs=0,g_presSumMs=0,g_presCntSec=0,g_recvSec=0,g_presSec=0;
+HANDLE g_frameLatencyWaitable=nullptr; long long g_waitSkip=0;
 long long DiagNowMs(){ return (long long)GetTickCount64(); }
 void DiagInit(){
  if(g_diagInit) return; g_diagInit=true;
@@ -57,7 +58,7 @@ void DiagInit(){
  if(!g_diagOn) return;
  std::string path=std::string(tmp)+"mpcvr-diag.log";
  g_diag=fopen(path.c_str(),"a");
- if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V2 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
+ if(g_diag){ fprintf(g_diag,"MPCVR_DIAG_4K60_V3 start tick=%lld\n",DiagNowMs()); fflush(g_diag); }
 }
 void DiagLog(const char* fmt,...){
  if(!g_diag) return; va_list ap; va_start(ap,fmt); vfprintf(g_diag,fmt,ap); va_end(ap); fflush(g_diag);
@@ -801,6 +802,7 @@ void CDX11VideoProcessor::ReleaseDevice()
 
 void CDX11VideoProcessor::ReleaseSwapChain()
 {
+	if (g_frameLatencyWaitable) { CloseHandle(g_frameLatencyWaitable); g_frameLatencyWaitable = nullptr; }
 	if (m_pDXGISwapChain1) {
 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
 	}
@@ -1484,6 +1486,7 @@ HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContex
 
 HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 {
+	DiagInit(); // V3: diag gate must be known before swapchain creation
 	DLog(L"CDX11VideoProcessor::InitSwapChain() - {}", m_pFilter->m_bExclusiveScreen ? L"fullscreen" : L"window");
 	CheckPointer(m_pDXGIFactory2, E_FAIL);
 
@@ -1526,8 +1529,8 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		desc1.SampleDesc.Count = 1;
 		desc1.SampleDesc.Quality = 0;
 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
-			desc1.BufferCount = bHdrOutput ? 6 : 2;
+		if (g_diagOn || (m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
+			desc1.BufferCount = g_diagOn ? 2 : (bHdrOutput ? 6 : 2);
 			desc1.Scaling = DXGI_SCALING_NONE;
 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
@@ -1535,6 +1538,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 			desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 		}
 		desc1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+		if (g_diagOn) desc1.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
 		DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenDesc = {};
 		fullscreenDesc.RefreshRate.Numerator = 0;
@@ -1555,8 +1559,8 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		desc1.SampleDesc.Count = 1;
 		desc1.SampleDesc.Quality = 0;
 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
-			desc1.BufferCount = bHdrOutput ? 6 : 2;
+		if (g_diagOn || (m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
+			desc1.BufferCount = g_diagOn ? 2 : (bHdrOutput ? 6 : 2);
 			desc1.Scaling = DXGI_SCALING_NONE;
 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
@@ -1564,6 +1568,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 			desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 		}
 		desc1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+		if (g_diagOn) desc1.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
 		DLogIf(m_windowRect.Width() < 8 || m_windowRect.Height() < 8,
 			L"CDX11VideoProcessor::InitSwapChain() : Invalid window size {}x{}, use {}x{}",
@@ -1577,6 +1582,18 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 
 	if (m_pDXGISwapChain1) {
 		m_UsedSwapEffect = desc1.SwapEffect;
+		if (g_diagOn) {
+			CComPtr<IDXGISwapChain2> pSwapChain2;
+			HRESULT hrW = m_pDXGISwapChain1->QueryInterface(IID_PPV_ARGS(&pSwapChain2));
+			HRESULT hrLat = E_FAIL;
+			if (SUCCEEDED(hrW)) {
+				hrLat = pSwapChain2->SetMaximumFrameLatency(1);
+				g_frameLatencyWaitable = pSwapChain2->GetFrameLatencyWaitableObject();
+			}
+			DiagLog("SWAPCHAIN tick=%lld swap_effect=%d buffer_count=%u flags=0x%x qi_hr=0x%08lx latency_hr=0x%08lx waitable=%p\n",
+				DiagNowMs(), (int)desc1.SwapEffect, desc1.BufferCount, desc1.Flags,
+				(unsigned long)hrW, (unsigned long)hrLat, (void*)g_frameLatencyWaitable);
+		}
 
 		HRESULT hr2 = m_pDXGISwapChain1->GetContainingOutput(&m_pDXGIOutput);
 
@@ -2840,6 +2857,16 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	}
 
 	long long diagPresStart = g_diagOn ? DiagNowMs() : 0;
+	if (g_diagOn && g_frameLatencyWaitable) {
+		DWORD waitRes = WaitForSingleObject(g_frameLatencyWaitable, 20);
+		if (waitRes == WAIT_TIMEOUT) {
+			g_waitSkip++; g_skip++;
+			if (g_waitSkip <= 5 || g_waitSkip % 60 == 0) DiagLog("WAIT_SKIP tick=%lld wait_skip=%lld pts_ms=%lld recv=%lld pres=%lld skip=%lld\n", DiagNowMs(), g_waitSkip, (long long)(frameStartTime/10000), g_recv, g_pres, g_skip);
+			DiagSummary(DiagNowMs(), (long long)(frameStartTime/10000));
+			return S_FALSE; // frame dropped, pipeline never blocks on present queue
+		}
+		diagPresStart = DiagNowMs();
+	}
 	g_bPresent = true;
 	// V2 trial: nonblocking Present when diag enabled; WAS_STILL_DRAWING = drop frame, never stall pipeline
 	hr = g_diagOn ? m_pDXGISwapChain1->Present(0, DXGI_PRESENT_DO_NOT_WAIT)
@@ -3496,7 +3523,7 @@ HRESULT CDX11VideoProcessor::SetWindowRect(const CRect& windowRect)
 	const UINT h = m_windowRect.Height();
 
 	if (m_pDXGISwapChain1 && !m_bExclusiveScreen) {
-		hr = m_pDXGISwapChain1->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+		hr = m_pDXGISwapChain1->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, g_diagOn ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
 	}
 
 	UpdateStatsByWindow();
